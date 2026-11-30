@@ -148,6 +148,7 @@ unsigned long jsonTimer = 0;
 unsigned long lastMenuInput = 0;
 unsigned long lastBlockMs = 0; // ms: duration of the last read round (500 ms block)
 #define MENU_TIMEOUT 120000UL // ms: close the menu automatically without input
+#define PORT_OPEN_QUIET_MS 1000   // v26.42: input ignored this long after the GX opens the USB port (echo)
 
 //Curent filter//
 float filterFrequency = 5.0 ;
@@ -659,7 +660,22 @@ void loop()
     canread();
   }
 
-  if (SERIALCONSOLE.available() > 0)
+  // v26.42: ignore everything that arrives in the first second after the GX opens the USB port
+  // (DTR goes up). Until Node-RED has switched the port to raw mode, Linux echoes what the Teensy
+  // sends straight back - and right after opening that is the start-up text the Teensy had in its
+  // USB buffer. "Recovery SOC: ..." was then read as 'S' (SOC from outside): after a Cerbo reboot the
+  // Teensy reported SOC 4 % and a measured 7 A for a minute and the SolarEdge started charging.
+  // Letters such as 'P', 'K', 'B' or 's' (menu) in that text could even change settings.
+  static bool dtrWas = false;
+  static uint32_t dtrUpMs = 0;
+  bool dtrNow = SERIALCONSOLE.dtr();
+  if (dtrNow && !dtrWas) dtrUpMs = millis();
+  dtrWas = dtrNow;
+  if (dtrNow && millis() - dtrUpMs < PORT_OPEN_QUIET_MS)
+  {
+    while (SERIALCONSOLE.available() > 0) SERIALCONSOLE.read();
+  }
+  else if (SERIALCONSOLE.available() > 0)
   {
     int c = SERIALCONSOLE.peek();
     if (menuload != 0 && isDirectCommand(c))
@@ -3924,7 +3940,7 @@ case 'r':  //r for reset
   //                          balance-from cell voltage in mV (and save), e.g. "B7,3" or "B7,3,3700"
   //   'S<soc>,<current A>' = SOC (%) and battery current (A, + = charging) from outside, e.g. a Lynx shunt
   //                          on the GX via Node-RED. Used while fresh (< 60 s). Not saved.
-  if (menuload == 0 && incomingByte == 'S')
+  if (menuload == 0 && incomingByte == 'S' && cmdNumberFollows())
   {
     float soc = Serial.parseFloat();
     float amps = Serial.parseFloat();
@@ -3946,7 +3962,7 @@ case 'r':  //r for reset
   //   'I<current A>' = battery current from outside FOR INFORMATION (+ = charging), e.g. calculated from the
   //                    SolarEdge battery power. Shown and sent to the inverter/GX; the SOC keeps coming from
   //                    the cell voltage (no coulomb counting on an estimate). Used while fresh (< 30 s).
-  if (menuload == 0 && incomingByte == 'I')
+  if (menuload == 0 && incomingByte == 'I' && cmdNumberFollows())
   {
     float amps = Serial.parseFloat();
     if (amps > -3000.0f && amps < 3000.0f && settings.cursens == Canbus &&
@@ -3956,7 +3972,7 @@ case 'r':  //r for reset
       currentact = amps * 1000.0f;   // mA, no filter (the source is already an average)
     }
   }
-  if (menuload == 0 && incomingByte == 'C')
+  if (menuload == 0 && incomingByte == 'C' && cmdNumberFollows())
   {
     long c = Serial.parseInt();
     SERIALCONSOLE.println();
@@ -3972,7 +3988,7 @@ case 'r':  //r for reset
     jsonTimer = 0;
   }
   //   'K<kbit>' = CAN speed (and save): K250 (VE.Can), K500 (CAN-bus BMS / LG RESU), also K125, K1000
-  if (menuload == 0 && incomingByte == 'K')
+  if (menuload == 0 && incomingByte == 'K' && cmdNumberFollows())
   {
     long k = Serial.parseInt();
     SERIALCONSOLE.println();
@@ -3989,7 +4005,7 @@ case 'r':  //r for reset
     jsonTimer = 0;
   }
   //   'P<n>' = CAN protocol to the inverter (and save): P0 = Victron, P1 = LG RESU LV (SolarEdge), P1 sets 500 kbit/s
-  if (menuload == 0 && incomingByte == 'P')
+  if (menuload == 0 && incomingByte == 'P' && cmdNumberFollows())
   {
     long p = Serial.parseInt();
     SERIALCONSOLE.println();
@@ -4012,7 +4028,7 @@ case 'r':  //r for reset
     else SERIALCONSOLE.println("CAN protocol: invalid value (P0 = Victron, P1 = LG RESU LV) - not changed");
     jsonTimer = 0;
   }
-  if (menuload == 0 && incomingByte == 'B')
+  if (menuload == 0 && incomingByte == 'B' && cmdNumberFollows())
   {
     // "B<start>,<stop>" or "B<start>,<stop>,<from mV>" (v26.37: optional balance-from voltage)
     long bStart = Serial.parseInt();
@@ -4728,6 +4744,20 @@ int32_t coldChargeLimit()
 }
 
 // Letters of the direct commands (Node-RED / dashboard). None of them is a menu key.
+/*
+  v26.42: a direct command with a value (S, I, C, K, P, B) only counts when its number follows
+  straight away, e.g. "S55.0,-3.2" or "B7,3". parseFloat()/parseInt() skip everything up to the next
+  digit, so text that happens to contain the same capital ("SOC: 4", "Pack ... 1") used to become
+  a command. Waits at most 20 ms for the next character (it is normally already there).
+*/
+bool cmdNumberFollows()
+{
+  uint32_t t0 = millis();
+  while (SERIALCONSOLE.available() == 0 && millis() - t0 < 20) {}
+  int c = SERIALCONSOLE.peek();
+  return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.';
+}
+
 bool isDirectCommand(int c)
 {
   return c == 'J' || c == 'T' || c == 'S' || c == 'I' || c == 'C' || c == 'K' || c == 'P' || c == 'B';
